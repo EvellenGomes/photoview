@@ -19,7 +19,7 @@
   const download = (blob, name) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); };
 
   // ---------- documento e camadas
-  const doc = { w: 0, h: 0, layers: [], active: 0, name: 'sem-titulo' };
+  const doc = { w: 0, h: 0, layers: [], active: 0, name: 'sem-titulo', guides: [] };
   let uid = 0, revCounter = 0;
   const active = () => doc.layers[doc.active];
   const touch = L => { L.rev = ++revCounter; };
@@ -616,7 +616,102 @@
     octx.setTransform(dpr, 0, 0, dpr, 0, 0);
     drawOverlay();
   }
-  function drawOverlay() {
+  // ---------- réguas, guias, grade e encaixe
+  const RULER = 20, SNAP_PX = 8;
+  const aids = { rulers: false, guides: true, grid: false, gridSize: 50, snap: true, lockGuides: false };
+  try { Object.assign(aids, JSON.parse(localStorage.getItem('photoview.aids') || '{}')); } catch { /* sem armazenamento: usa o padrão */ }
+  const saveAids = () => { try { localStorage.setItem('photoview.aids', JSON.stringify(aids)); } catch { /* ignora */ } };
+  // linhas às quais o ponteiro pode encaixar num eixo ('x' = guias verticais)
+  function snapLines(axis, skip) {
+    const size = axis === 'x' ? doc.w : doc.h, list = [0, size / 2, size];
+    if (aids.guides) for (const g of doc.guides) if (g !== skip && g.o === (axis === 'x' ? 'v' : 'h')) list.push(g.p);
+    return list;
+  }
+  // menor ajuste que encosta um dos valores (anchors) numa linha de encaixe, ou 0
+  function snapDelta(anchors, axis, skip) {
+    const tol = SNAP_PX / view.zoom, lines = snapLines(axis, skip);
+    let best = null;
+    for (const v of anchors) {
+      const cand = aids.grid && aids.gridSize > 0 ? [...lines, Math.round(v / aids.gridSize) * aids.gridSize] : lines;
+      for (const l of cand) { const d = l - v; if (Math.abs(d) <= tol && (best === null || Math.abs(d) < Math.abs(best))) best = d; }
+    }
+    return best || 0;
+  }
+  const snapOn = e => aids.snap && !(e && (e.ctrlKey || e.metaKey)); // Ctrl segurado desliga o encaixe na hora
+  const snapPoint = (p, e) => snapOn(e) ? { x: p.x + snapDelta([p.x], 'x'), y: p.y + snapDelta([p.y], 'y') } : p;
+  // guia sob o ponteiro (4 px de folga na tela)
+  function guideAt(p) {
+    if (!aids.guides) return null;
+    const tol = 4 / view.zoom;
+    return doc.guides.find(g => Math.abs((g.o === 'v' ? p.x : p.y) - g.p) <= tol) || null;
+  }
+  function drawGridGuides() {
+    const z = view.zoom, dpr = devicePixelRatio || 1, W = overlay.width / dpr, H = overlay.height / dpr;
+    octx.save();
+    if (aids.grid && aids.gridSize > 0 && aids.gridSize * z >= 4) {
+      const x0 = view.x, y0 = view.y, x1 = view.x + doc.w * z, y1 = view.y + doc.h * z;
+      octx.beginPath();
+      for (let v = 0; v <= doc.w; v += aids.gridSize) { const X = Math.round(x0 + v * z) + .5; if (X >= 0 && X <= W) { octx.moveTo(X, y0); octx.lineTo(X, y1); } }
+      for (let v = 0; v <= doc.h; v += aids.gridSize) { const Y = Math.round(y0 + v * z) + .5; if (Y >= 0 && Y <= H) { octx.moveTo(x0, Y); octx.lineTo(x1, Y); } }
+      octx.strokeStyle = 'rgba(128,128,128,.55)'; octx.lineWidth = 1; octx.stroke();
+    }
+    if (aids.guides && doc.guides.length) {
+      octx.beginPath();
+      for (const g of doc.guides) {
+        if (g.o === 'v') { const X = Math.round(view.x + g.p * z) + .5; octx.moveTo(X, 0); octx.lineTo(X, H); }
+        else { const Y = Math.round(view.y + g.p * z) + .5; octx.moveTo(0, Y); octx.lineTo(W, Y); }
+      }
+      octx.strokeStyle = '#22d3ee'; octx.lineWidth = 1; octx.stroke();
+    }
+    octx.restore();
+  }
+  function drawRulers() {
+    if (!aids.rulers) return;
+    const z = view.zoom, dpr = devicePixelRatio || 1, W = overlay.width / dpr, H = overlay.height / dpr;
+    // passo "redondo" com pelo menos ~60 px na tela entre os números
+    const step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000].find(v => v * z >= 60) || 20000;
+    const minor = step / (step % 25 === 0 && step % 50 !== 0 ? 5 : step === 2 || step === 20 || step === 200 || step === 2000 ? 4 : 5);
+    octx.save();
+    octx.fillStyle = '#2b2d31'; octx.fillRect(0, 0, W, RULER); octx.fillRect(0, 0, RULER, H);
+    octx.strokeStyle = '#6b6f76'; octx.fillStyle = '#b8bbc0'; octx.lineWidth = 1; octx.font = '10px system-ui, sans-serif'; octx.textBaseline = 'top';
+    for (const axis of ['x', 'y']) {
+      const origin = axis === 'x' ? view.x : view.y, len = axis === 'x' ? W : H;
+      const first = Math.floor((RULER - origin) / z / minor) * minor, last = (len - origin) / z;
+      octx.beginPath();
+      for (let n = 0; first + n * minor <= last; n++) {
+        const v = first + n * minor, pos = Math.round(origin + v * z) + .5;
+        if (pos < RULER) continue;
+        const major = Math.abs(v / step - Math.round(v / step)) < 1e-6, size = major ? RULER : 6;
+        if (axis === 'x') { octx.moveTo(pos, RULER); octx.lineTo(pos, RULER - size); } else { octx.moveTo(RULER, pos); octx.lineTo(RULER - size, pos); }
+        if (major) {
+          const label = String(Math.round(v));
+          if (axis === 'x') octx.fillText(label, pos + 3, 2);
+          else { octx.save(); octx.translate(2, pos + 3); octx.rotate(Math.PI / 2); octx.textBaseline = 'bottom'; octx.fillText(label, 0, 0); octx.restore(); }
+        }
+      }
+      octx.stroke();
+    }
+    if (cursor.in) { // marcador da posição do ponteiro nas réguas
+      const X = view.x + cursor.x * z, Y = view.y + cursor.y * z;
+      octx.beginPath();
+      if (X >= RULER) { octx.moveTo(X, 0); octx.lineTo(X, RULER); }
+      if (Y >= RULER) { octx.moveTo(0, Y); octx.lineTo(RULER, Y); }
+      octx.strokeStyle = '#f59e0b'; octx.stroke();
+    }
+    octx.fillStyle = '#33363b'; octx.fillRect(0, 0, RULER, RULER);
+    octx.strokeStyle = '#3d4046'; octx.beginPath(); octx.moveTo(0, RULER + .5); octx.lineTo(W, RULER + .5); octx.moveTo(RULER + .5, 0); octx.lineTo(RULER + .5, H); octx.stroke();
+    octx.restore();
+  }
+  function drawOverlay() { drawOverlayBase(); drawGridGuides(); drawRulers(); }
+  function syncAidMenu() {
+    const map = { toggleRulers: aids.rulers, toggleGuides: aids.guides, toggleGrid: aids.grid, toggleSnap: aids.snap, toggleLockGuides: aids.lockGuides };
+    for (const [cmd, on] of Object.entries(map)) document.querySelectorAll('[data-cmd="' + cmd + '"]').forEach(b => b.classList.toggle('checked', !!on));
+  }
+  function toggleAid(key, label) {
+    aids[key] = !aids[key]; saveAids(); syncAidMenu(); drawOverlay();
+    status(label + (aids[key] ? ': ligado' : ': desligado'));
+  }
+  function drawOverlayBase() {
     octx.clearRect(0, 0, overlay.width, overlay.height);
     const z = view.zoom, sx = x => view.x + x * z, sy = y => view.y + y * z;
     const ants = (path) => {
@@ -743,6 +838,9 @@
     if (i < 0 || i >= history.states.length || i === history.index) return;
     if (xf) cancelTransform(); // clicar no histórico com transformação aberta: cancela antes
     commitText();
+    // passos que mudaram a geometria do documento levam as guias junto
+    for (let k = history.index; k > i; k--) if (history.states[k].guideStep) doc.guides = copyGuides(history.states[k].guideStep.before);
+    for (let k = history.index + 1; k <= i; k++) if (history.states[k].guideStep) doc.guides = copyGuides(history.states[k].guideStep.after);
     history.index = i;
     restore(history.states[i].snap);
   }
@@ -751,7 +849,7 @@
   function createDoc(w, h, background, { label = 'Novo documento', name = 'sem-titulo', draw } = {}) {
     commitText();
     setDocSize(w, h);
-    doc.name = name; doc.layers = []; doc.active = 0; sel = null;
+    doc.name = name; doc.layers = []; doc.active = 0; sel = null; doc.guides = [];
     const L = makeLayer('Fundo');
     const c = ctxOf(L.canvas);
     if (background && background !== 'transparent') { c.fillStyle = background; c.fillRect(0, 0, w, h); }
@@ -801,7 +899,7 @@
   // ---------- projeto (.pview = JSON com as camadas em PNG)
   function saveProject() {
     const data = {
-      app: 'photoview', version: 1, w: doc.w, h: doc.h, active: doc.active,
+      app: 'photoview', version: 1, w: doc.w, h: doc.h, active: doc.active, guides: doc.guides,
       layers: doc.layers.map(L => ({ name: L.name, visible: L.visible, opacity: L.opacity, blend: L.blend, fx: L.fx || null, adj: L.adj || null, text: L.text || null, shape: L.shape || null, id: L.id, group: !!L.group, pid: L.pid || 0, collapsed: !!L.collapsed, clip: !!L.clip, lockAlpha: !!L.lockAlpha, lockPixels: !!L.lockPixels, lockPos: !!L.lockPos, maskOn: L.maskOn, mask: L.mask ? L.mask.toDataURL('image/png') : null, data: L.canvas.toDataURL('image/png') })),
     };
     download(new Blob([JSON.stringify(data)], { type: 'application/json' }), `${doc.name}.pview`);
@@ -817,6 +915,7 @@
       commitText();
       setDocSize(data.w, data.h);
       doc.name = baseName(file); sel = null;
+      doc.guides = (Array.isArray(data.guides) ? data.guides : []).filter(g => g && (g.o === 'h' || g.o === 'v') && Number.isFinite(g.p)).map(g => ({ o: g.o, p: g.p }));
       doc.layers = data.layers.map((l, i) => {
         const L = makeLayer(l.name);
         Object.assign(L, { visible: l.visible, opacity: l.opacity, blend: l.blend, fx: l.fx || null, adj: l.adj || null, text: l.text || null, shape: l.shape || null, maskEdit: !!l.adj, group: !!l.group, collapsed: !!l.collapsed, clip: !!l.clip, lockAlpha: !!l.lockAlpha, lockPixels: !!l.lockPixels, lockPos: !!l.lockPos, _oid: l.id, _opid: l.pid || 0 });
@@ -1268,9 +1367,22 @@
     const dir = rot(hit.sx, hit.sy, b.angle), a = ((Math.atan2(dir.y, dir.x) * 180 / Math.PI) + 180) % 180;
     return a < 22.5 || a >= 157.5 ? 'ew-resize' : a < 67.5 ? 'nwse-resize' : a < 112.5 ? 'ns-resize' : 'nesw-resize';
   }
+  function unionBounds(list) {
+    const l = list.filter(Boolean);
+    if (!l.length) return null;
+    const x = Math.min(...l.map(b => b.x)), y = Math.min(...l.map(b => b.y));
+    return { x, y, w: Math.max(...l.map(b => b.x + b.w)) - x, h: Math.max(...l.map(b => b.y + b.h)) - y };
+  }
+  // encaixa uma caixa sem giro (recorte / transformação) pelas bordas e centro
+  function snapBoxMove(box, e) {
+    if (box.angle || !snapOn(e)) return box;
+    const dx = snapDelta([box.cx - box.w / 2, box.cx, box.cx + box.w / 2], 'x'), dy = snapDelta([box.cy - box.h / 2, box.cy, box.cy + box.h / 2], 'y');
+    return { ...box, cx: box.cx + dx, cy: box.cy + dy };
+  }
   function cropDrag(p, e) {
+    if (drag.mode === 'resize' && !drag.box0.angle) p = snapPoint(p, e);
     const b = drag.box0;
-    if (drag.mode === 'move') { crop = { ...b, cx: b.cx + p.x - drag.a.x, cy: b.cy + p.y - drag.a.y }; if (crop.angle) fitRotated(); return; }
+    if (drag.mode === 'move') { crop = snapBoxMove({ ...b, cx: b.cx + p.x - drag.a.x, cy: b.cy + p.y - drag.a.y }, e); if (crop.angle) fitRotated(); return; }
     if (drag.mode === 'rotate') {
       const a0 = Math.atan2(drag.a.y - b.cy, drag.a.x - b.cx), a1 = Math.atan2(p.y - b.cy, p.x - b.cx);
       let ang = b.angle + a1 - a0;
@@ -1305,7 +1417,7 @@
     if (!angle && nw === doc.w && nh === doc.h && cx === doc.w / 2 && cy === doc.h / 2) return status('A caixa cobre a imagem inteira: nada a recortar');
     transformAll(nw, nh, angle ? 'Recortar e endireitar' : 'Recortar', (c, src) => {
       c.translate(nw / 2, nh / 2); c.rotate(-angle); c.translate(-cx, -cy); c.drawImage(src, 0, 0);
-    });
+    }, angle ? () => null : offsetGuides(nw / 2 - cx, nh / 2 - cy)); // endireitar descarta as guias
     initCrop(); buildOptions(); drawOverlay();
   }
   function drawCropOverlay(sx, sy) {
@@ -1414,7 +1526,8 @@
   }
   function xfDrag(p, e) {
     const b = drag.box0;
-    if (drag.mode === 'move') { xf.box = { ...b, cx: b.cx + p.x - drag.a.x, cy: b.cy + p.y - drag.a.y }; }
+    if (drag.mode === 'resize' && !b.angle) p = snapPoint(p, e);
+    if (drag.mode === 'move') { xf.box = snapBoxMove({ ...b, cx: b.cx + p.x - drag.a.x, cy: b.cy + p.y - drag.a.y }, e); }
     else if (drag.mode === 'rotate') {
       const a0 = Math.atan2(drag.a.y - b.cy, drag.a.x - b.cx), a1 = Math.atan2(p.y - b.cy, p.x - b.cx);
       let ang = b.angle + a1 - a0;
@@ -1970,6 +2083,17 @@
       panning = { sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y }; updateCursor(); return;
     }
     if (e.button !== 0) return;
+    const rs = screenPt(e);
+    if (aids.rulers && (rs.x < RULER || rs.y < RULER)) { // arrastar da régua cria uma guia
+      if ((rs.x < RULER && rs.y < RULER) || xf) return;
+      const q = docPt(e), g = rs.y < RULER ? { o: 'h', p: q.y } : { o: 'v', p: q.x };
+      doc.guides.push(g); aids.guides = true; syncAidMenu();
+      drag = { tool: 'guide', g, sp: rs }; drawOverlay(); return;
+    }
+    if (tool === 'move' && !xf && !aids.lockGuides) { // a ferramenta Mover pega guias existentes
+      const g = guideAt(docPt(e));
+      if (g) { drag = { tool: 'guide', g, sp: rs }; return; }
+    }
     const p = docPt(e);
     if (xf) { drag = { tool: 'xf', a: p, box0: { ...xf.box }, ...cropHit(p, xf.box) }; return; }
     switch (tool) {
@@ -1991,11 +2115,11 @@
         drag = { tool };
         break;
       case 'marquee':
-        drag = { tool, a: p, moved: false, mode: selModeFrom(e, opts.marquee.mode) };
+        drag = { tool, a: snapPoint(p, e), moved: false, mode: selModeFrom(e, opts.marquee.mode) };
         break;
       case 'smudge': if (smudgeDown(p)) drag = { tool }; break;
       case 'pen': penDown(p, e); break;
-      case 'shape': drag = { tool, a: p, moved: false }; break;
+      case 'shape': drag = { tool, a: snapPoint(p, e), moved: false }; break;
       case 'quick': {
         const o = opts.quick, src = o.allLayers ? flattenCanvas(null) : active().canvas;
         qs = { mode: selModeFrom(e, o.mode), base: sel ? selMaskCanvas() : null, seed: newCanvas(doc.w, doc.h), data: ctxOf(src).getImageData(0, 0, doc.w, doc.h).data,
@@ -2031,7 +2155,7 @@
           if (G.lockPos) { status('A posição deste grupo está bloqueada'); break; }
           const items = descendantsOf(G).filter(l => !l.group && !l.lockPos).map(l => ({ L: l, base: cloneCanvas(l.canvas), mask: l.mask ? cloneCanvas(l.mask) : null }));
           if (!items.length) { status('O grupo está vazio'); break; }
-          drag = { tool, a: p, group: true, items, moved: false };
+          drag = { tool, a: p, group: true, items, moved: false, snapBox: aids.snap ? unionBounds(items.map(it => contentBounds(it.base))) : null };
           break;
         }
         if (!layerEditable(true)) break;
@@ -2044,7 +2168,7 @@
           hole = cloneCanvas(src);
           eraseSel(hole.getContext('2d'));
         }
-        drag = { tool, a: p, float, hole, tc, sel0: sel && { ...sel }, moved: false };
+        drag = { tool, a: p, float, hole, tc, sel0: sel && { ...sel }, moved: false, snapBox: aids.snap ? contentBounds(float) : null };
         break;
       }
       case 'bucket':
@@ -2074,6 +2198,16 @@
     const p = docPt(e);
     cursor.x = p.x; cursor.y = p.y; cursor.in = true;
     $('#stPos').textContent = `${Math.floor(p.x)}, ${Math.floor(p.y)}`;
+    if (drag && drag.tool === 'guide') {
+      const g = drag.g, axis = g.o === 'v' ? 'x' : 'y';
+      let v = g.o === 'v' ? p.x : p.y;
+      if (snapOn(e)) v += snapDelta([v], axis, g);
+      g.p = Math.round(v); drag.sp = screenPt(e);
+      ws.style.cursor = g.o === 'v' ? 'ew-resize' : 'ns-resize';
+      drawOverlay(); status('Guia ' + (g.o === 'v' ? 'vertical' : 'horizontal') + ': ' + g.p + ' px'); return;
+    }
+    if (!drag && !panning && !spaceDown && !xf && tool === 'move') { const g = aids.lockGuides ? null : guideAt(p); ws.style.cursor = g ? (g.o === 'v' ? 'ew-resize' : 'ns-resize') : CURSORS.move; }
+    if (!panning && aids.rulers) drawOverlay(); // atualiza o marcador nas réguas
     if (panning) {
       view.x = panning.vx + e.clientX - panning.sx; view.y = panning.vy + e.clientY - panning.sy;
       applyView(); return;
@@ -2098,7 +2232,7 @@
       case 'smudge': smudgeTo(p); break;
       case 'pen': penMove(p, e); break;
       case 'shape': {
-        const o = opts.shape; let w = p.x - drag.a.x, h = p.y - drag.a.y;
+        const o = opts.shape, q = snapPoint(p, e); let w = q.x - drag.a.x, h = q.y - drag.a.y;
         if (Math.abs(w) < 2 && Math.abs(h) < 2 && !drag.moved) return;
         drag.moved = true;
         if (e.shiftKey) {
@@ -2124,7 +2258,7 @@
         break;
       }
       case 'marquee': {
-        let w = p.x - drag.a.x, h = p.y - drag.a.y;
+        const q = snapPoint(p, e); let w = q.x - drag.a.x, h = q.y - drag.a.y;
         if (e.shiftKey && drag.mode === 'new') { const m = Math.max(Math.abs(w), Math.abs(h)); w = Math.sign(w || 1) * m; h = Math.sign(h || 1) * m; }
         if (Math.abs(w) < 1 && Math.abs(h) < 1 && !drag.moved) return;
         drag.moved = true;
@@ -2135,7 +2269,12 @@
         break;
       }
       case 'move': {
-        const dx = Math.round(p.x - drag.a.x), dy = Math.round(p.y - drag.a.y);
+        let dx = Math.round(p.x - drag.a.x), dy = Math.round(p.y - drag.a.y);
+        const sb = drag.snapBox;
+        if (sb && snapOn(e)) {
+          dx = Math.round(dx + snapDelta([sb.x + dx, sb.x + sb.w / 2 + dx, sb.x + sb.w + dx], 'x'));
+          dy = Math.round(dy + snapDelta([sb.y + dy, sb.y + sb.h / 2 + dy, sb.y + sb.h + dy], 'y'));
+        }
         drag.moved = drag.moved || dx !== 0 || dy !== 0; drag.dx = dx; drag.dy = dy;
         if (drag.group) {
           for (const it of drag.items) {
@@ -2260,6 +2399,15 @@
         gradLine = null; render();
         break;
       case 'smudge': smudgeUp(); break;
+      case 'guide': {
+        // soltar sobre a régua (ou fora da imagem) apaga a guia
+        const g = d.g, r = ws.getBoundingClientRect(), sp = d.sp;
+        const onRuler = aids.rulers && (g.o === 'v' ? sp.x < RULER : sp.y < RULER);
+        const outside = sp.x < 0 || sp.y < 0 || sp.x > r.width || sp.y > r.height || g.p < 0 || g.p > (g.o === 'v' ? doc.w : doc.h);
+        if (onRuler || outside) { const i = doc.guides.indexOf(g); if (i >= 0) doc.guides.splice(i, 1); status('Guia removida'); }
+        updateCursor(); drawOverlay();
+        break;
+      }
       case 'lasso': finishLasso(); break;
       case 'pen':
         if (d.kind === 'anchor' || d.kind === 'handle') { if (d.moved && penEdit) penApplyEdit(true, d.kind === 'anchor' ? 'Mover ponto' : 'Ajustar curva'); }
@@ -2615,7 +2763,10 @@
   }
 
   // ---------- transformações de imagem
-  function transformAll(nw, nh, label, draw) {
+  // mapGuide recebe uma guia e devolve a nova guia (ou null para descartar)
+  const offsetGuides = (dx, dy) => g => ({ o: g.o, p: g.p + (g.o === 'v' ? dx : dy) });
+  const copyGuides = list => list.map(g => ({ ...g }));
+  function transformAll(nw, nh, label, draw, mapGuide = g => g) {
     commitText();
     for (const L of doc.layers) {
       const nc = newCanvas(nw, nh), c = ctxOf(nc);
@@ -2636,19 +2787,25 @@
       touch(L);
     }
     setDocSize(nw, nh); sel = null;
-    pushHistory(label); render(); fitView(true);
+    const before = copyGuides(doc.guides);
+    doc.guides = before.map(mapGuide).filter(g => g && g.p >= 0 && g.p <= (g.o === 'v' ? nw : nh)).map(g => ({ o: g.o, p: Math.round(g.p) }));
+    pushHistory(label);
+    history.states[history.index].guideStep = { before, after: copyGuides(doc.guides) };
+    render(); fitView(true);
   }
   const rotate = (deg) => {
     const swap = deg !== 180, nw = swap ? doc.h : doc.w, nh = swap ? doc.w : doc.h;
     transformAll(nw, nh, deg === 180 ? 'Girar 180°' : 'Girar 90°', (c, src) => {
       if (deg === 90) c.translate(nw, 0); else if (deg === -90) c.translate(0, nh); else c.translate(nw, nh);
       c.rotate(deg * Math.PI / 180); c.drawImage(src, 0, 0);
-    });
+    }, g => deg === 180 ? { o: g.o, p: (g.o === 'v' ? nw : nh) - g.p }
+      : deg === 90 ? (g.o === 'v' ? { o: 'h', p: g.p } : { o: 'v', p: nw - g.p })
+      : (g.o === 'v' ? { o: 'h', p: nh - g.p } : { o: 'v', p: g.p }));
   };
   const flip = h => transformAll(doc.w, doc.h, h ? 'Espelhar horizontal' : 'Espelhar vertical', (c, src) => {
     if (h) { c.translate(doc.w, 0); c.scale(-1, 1); } else { c.translate(0, doc.h); c.scale(1, -1); }
     c.drawImage(src, 0, 0);
-  });
+  }, g => g.o === (h ? 'v' : 'h') ? { o: g.o, p: (h ? doc.w : doc.h) - g.p } : g);
 
   // ---------- comandos
   const BLENDS = [['source-over', 'Normal'], ['multiply', 'Multiplicação'], ['screen', 'Divisão (Screen)'], ['overlay', 'Sobrepor'], ['darken', 'Escurecer'], ['lighten', 'Clarear'], ['color-dodge', 'Subexposição de cores'], ['color-burn', 'Superexposição de cores'], ['hard-light', 'Luz direta'], ['soft-light', 'Luz suave'], ['difference', 'Diferença'], ['exclusion', 'Exclusão'], ['hue', 'Matiz'], ['saturation', 'Saturação'], ['color', 'Cor'], ['luminosity', 'Luminosidade']];
@@ -2693,6 +2850,31 @@
     openProject: () => $('#fileProject').click(),
     saveProject,
     exportAs: () => exportDialog(),
+    toggleRulers: () => toggleAid('rulers', 'Réguas'),
+    toggleGuides: () => toggleAid('guides', 'Guias'),
+    toggleGrid: () => toggleAid('grid', 'Grade'),
+    toggleSnap: () => toggleAid('snap', 'Encaixe'),
+    toggleLockGuides: () => toggleAid('lockGuides', 'Bloqueio das guias'),
+    clearGuides: () => { if (!doc.guides.length) return status('Não há guias'); doc.guides = []; drawOverlay(); status('Guias removidas'); },
+    newGuide: () => openDialog({
+      title: 'Nova guia',
+      fields: [
+        { key: 'o', label: 'Direção', type: 'select', value: 'v', options: [['v', 'Vertical'], ['h', 'Horizontal']] },
+        { key: 'pos', label: 'Posição', type: 'number', min: 0, max: 20000, step: 1, value: Math.round(doc.w / 2) },
+        { key: 'unit', label: 'Unidade', type: 'select', value: 'px', options: [['px', 'Pixels'], ['pct', 'Porcentagem']] },
+      ],
+      onInput: (v, set, k) => { if (k === 'o' || k === 'unit') set('pos', v.unit === 'pct' ? 50 : Math.round((v.o === 'v' ? doc.w : doc.h) / 2)); },
+      onOk: v => {
+        const size = v.o === 'v' ? doc.w : doc.h, raw = v.unit === 'pct' ? size * v.pos / 100 : v.pos;
+        if (!Number.isFinite(raw) || raw < 0 || raw > size) return status('Posição fora da imagem (0 a ' + (v.unit === 'pct' ? '100%' : size + ' px') + ')');
+        doc.guides.push({ o: v.o, p: Math.round(raw) }); aids.guides = true; saveAids(); syncAidMenu(); drawOverlay();
+      },
+    }),
+    gridSettings: () => openDialog({
+      title: 'Grade',
+      fields: [{ key: 'size', label: 'Espaçamento (px)', type: 'number', min: 2, max: 2000, step: 1, value: aids.gridSize }],
+      onOk: v => { aids.gridSize = Math.min(2000, Math.max(2, Math.round(v.size) || 50)); aids.grid = true; saveAids(); syncAidMenu(); drawOverlay(); },
+    }),
     exportPNG: () => exportAs('image/png', 'png'),
     exportJPG: () => exportAs('image/jpeg', 'jpg'),
     exportWEBP: () => exportAs('image/webp', 'webp'),
@@ -2766,7 +2948,8 @@
         },
         onOk: v => {
           const nw = Math.min(12000, Math.max(1, v.w | 0)), nh = Math.min(12000, Math.max(1, v.h | 0));
-          transformAll(nw, nh, 'Tamanho da imagem', (c, src) => c.drawImage(src, 0, 0, nw, nh));
+          const kx = nw / doc.w, ky = nh / doc.h;
+          transformAll(nw, nh, 'Tamanho da imagem', (c, src) => c.drawImage(src, 0, 0, nw, nh), g => ({ o: g.o, p: g.p * (g.o === 'v' ? kx : ky) }));
         },
       });
     },
@@ -2781,13 +2964,13 @@
         const nw = Math.min(12000, Math.max(1, v.w | 0)), nh = Math.min(12000, Math.max(1, v.h | 0));
         const [ax, ay] = v.anchor.split(',').map(Number);
         const ox = Math.round((nw - doc.w) * ax / 2), oy = Math.round((nh - doc.h) * ay / 2);
-        transformAll(nw, nh, 'Tamanho da tela', (c, src) => c.drawImage(src, ox, oy));
+        transformAll(nw, nh, 'Tamanho da tela', (c, src) => c.drawImage(src, ox, oy), offsetGuides(ox, oy));
       },
     }),
     crop: () => {
       const r = selBounds();
       if (!r) return status('Faça uma seleção para cortar');
-      transformAll(r.w, r.h, 'Cortar', (c, src) => c.drawImage(src, -r.x, -r.y));
+      transformAll(r.w, r.h, 'Cortar', (c, src) => c.drawImage(src, -r.x, -r.y), offsetGuides(-r.x, -r.y));
     },
     rotCW: () => rotate(90), rotCCW: () => rotate(-90), rot180: () => rotate(180),
     flipH: () => flip(true), flipV: () => flip(false),
@@ -3026,7 +3209,7 @@
       // durante a transformação: desfazer cancela; zoom continua; o resto confirma antes
       if (cmd === 'undo') return cancelTransform();
       if (cmd === 'freeTransform') return;
-      if (!['zoomIn', 'zoomOut', 'fit', 'actual'].includes(cmd)) applyTransform();
+      if (!['zoomIn', 'zoomOut', 'fit', 'actual', 'toggleRulers', 'toggleGuides', 'toggleGrid', 'toggleSnap', 'toggleLockGuides'].includes(cmd)) applyTransform();
     }
     if (cmd.startsWith('adj:')) return runAdjust(cmd.slice(4));
     if (cmd.startsWith('fx:')) return runInstant(cmd.slice(3));
@@ -3407,6 +3590,9 @@
       else if (k === 'd') cmd = 'deselect';
       else if (k === 'i') cmd = e.altKey ? 'imageSize' : e.shiftKey ? 'invertSel' : 'fx:invert';
       else if (k === 'r' && e.altKey) cmd = 'refineSel';
+      else if (k === 'r' && !e.shiftKey) cmd = 'toggleRulers';
+      else if (k === ';' || k === ':') cmd = e.shiftKey ? 'toggleSnap' : 'toggleGuides';
+      else if (k === "'") cmd = 'toggleGrid';
       else if (k === 'c') cmd = e.altKey ? 'canvasSize' : (window.getSelection().toString() ? null : 'copy');
       else if (k === 'u') cmd = e.shiftKey ? 'fx:desaturate' : 'adj:hsl';
       else if (k === 'l') cmd = 'adj:levels';
@@ -3468,5 +3654,6 @@
   resizeOverlay();
   createDoc(1200, 800, '#ffffff');
   setTool('brush');
+  syncAidMenu();
   window.PhotoView = { doc, history, run, view }; // útil para depuração
 })();

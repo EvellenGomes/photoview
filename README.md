@@ -31,6 +31,7 @@ Editor de imagens web no estilo Photoshop, feito com HTML, CSS e JavaScript puro
 - Seleção: modos nova/adicionar (Shift)/subtrair (Alt)/interseção (Shift+Alt), inverter (Ctrl+Shift+I), refinar seleção (Ctrl+Alt+R: suavizar, expandir e contrair com prévia); pincel, filtros, preencher, mover e copiar respeitam a seleção
 - Histórico com painel (até 40 passos), desfazer/refazer
 - Abrir imagem, colar (Ctrl+V), arrastar arquivo, exportar PNG/JPEG/WebP (rápido) ou “Exportar como…” (Ctrl+Alt+E: formato, qualidade, escala e fundo, com prévia da imagem e de um detalhe a 100% e o tamanho do arquivo ao vivo), salvar/abrir projeto `.pview` com camadas
+- Réguas (Ctrl+R), guias arrastadas das réguas ou criadas por posição (px ou %), grade configurável (Ctrl+') e encaixe (Ctrl+Shift+;, segure Ctrl para soltar) em seleção retangular/elíptica, formas, recorte, Mover e transformação livre; Mover reposiciona guias, soltar na régua apaga, e elas são salvas no projeto `.pview`
 
 ## Arquivos
 - `index.html` – layout e menus
